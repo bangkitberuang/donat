@@ -9,6 +9,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const YTDLP_PATH = process.env.YTDLP_PATH || (process.platform === 'win32' ? path.join(__dirname, 'yt-dlp.exe') : 'yt-dlp');
 const YTDLP_PROXY = (process.env.YTDLP_PROXY || '').trim();
+const YTDLP_PLAYER_CLIENT = (process.env.YTDLP_PLAYER_CLIENT || '').trim();
 const COOKIES_PATH = path.join(__dirname, 'cookies.txt');
 
 /** Inspect YouTube auth cookie presence without exposing secret cookie values. */
@@ -62,12 +63,20 @@ function removeFileQuietly(filePath) {
 }
 
 function buildBaseYtdlpArgs(tempCookiePath) {
-  const args = ['--no-playlist'];
+  const args = [
+    '--no-playlist',
+    '--js-runtimes', 'deno',
+    '--js-runtimes', `node:${process.execPath}`,
+    '--remote-components', 'ejs:github'
+  ];
   if (tempCookiePath) {
     args.push('--cookies', tempCookiePath);
   }
   if (YTDLP_PROXY) {
     args.push('--proxy', YTDLP_PROXY);
+  }
+  if (YTDLP_PLAYER_CLIENT) {
+    args.push('--extractor-args', `youtube:player_client=${YTDLP_PLAYER_CLIENT}`);
   }
   return args;
 }
@@ -84,6 +93,13 @@ function classifyYtdlpError(stderr, errMsg, mode) {
       return 'YouTube menolak akses karena cookies.txt belum memiliki sesi login .youtube.com (LOGIN_INFO). Ekspor ulang via Incognito youtube.com/robots.txt dengan akun cadangan.';
     }
     return 'YouTube mendeteksi bot pada IP server. Perbarui cookies via Incognito youtube.com/robots.txt atau gunakan YTDLP_PROXY residensial.';
+  }
+  if (
+    errOutput.includes('Requested format is not available') ||
+    errOutput.includes('SABR') ||
+    errOutput.includes('n challenge solving failed')
+  ) {
+    return 'Format media tidak tersedia atau dibatasi YouTube (SABR/JS challenge). Pastikan yt-dlp, runtime JS, dan cookies aktif.';
   }
   if (errOutput.includes('This video is unavailable') || errOutput.includes('Video unavailable')) {
     return 'Video tidak tersedia atau telah dihapus oleh pemiliknya.';
