@@ -8,13 +8,92 @@ const os = require('os');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const YTDLP_PATH = process.env.YTDLP_PATH || (process.platform === 'win32' ? path.join(__dirname, 'yt-dlp.exe') : 'yt-dlp');
+const YTDLP_PROXY = (process.env.YTDLP_PROXY || '').trim();
 const COOKIES_PATH = path.join(__dirname, 'cookies.txt');
 
-function getCookieArgs() {
-  if (fs.existsSync(COOKIES_PATH)) {
-    return ['--cookies', COOKIES_PATH];
+/** Inspect YouTube auth cookie presence without exposing secret cookie values. */
+function inspectCookiesStatus() {
+  if (!fs.existsSync(COOKIES_PATH)) {
+    return { exists: false, hasYoutubeLoginInfo: false, hasYoutubeSid: false };
   }
-  return [];
+  try {
+    const lines = fs.readFileSync(COOKIES_PATH, 'utf8').split(/\r?\n/);
+    let hasYoutubeLoginInfo = false;
+    let hasYoutubeSid = false;
+    for (const line of lines) {
+      let raw = line;
+      if (raw.startsWith('#HttpOnly_')) {
+        raw = raw.slice('#HttpOnly_'.length);
+      } else if (!raw || raw.startsWith('#')) {
+        continue;
+      }
+      const parts = raw.split('\t');
+      if (parts.length < 7) continue;
+      const domain = parts[0];
+      const name = parts[5];
+      if (domain === '.youtube.com' || domain === 'www.youtube.com' || domain === 'youtube.com') {
+        if (name === 'LOGIN_INFO') hasYoutubeLoginInfo = true;
+        if (name === 'SAPISID' || name === '__Secure-1PAPISID' || name === '__Secure-3PAPISID') {
+          hasYoutubeSid = true;
+        }
+      }
+    }
+    return { exists: true, hasYoutubeLoginInfo, hasYoutubeSid };
+  } catch (e) {
+    return { exists: true, hasYoutubeLoginInfo: false, hasYoutubeSid: false };
+  }
+}
+
+/** Copy cookies.txt to a per-request temp file so yt-dlp cannot overwrite or corrupt the source file. */
+function prepareCookieCopy(tempId) {
+  if (!fs.existsSync(COOKIES_PATH)) return null;
+  const tempCookiePath = path.join(os.tmpdir(), `donat_cookies_${tempId}.txt`);
+  try {
+    fs.copyFileSync(COOKIES_PATH, tempCookiePath);
+    return tempCookiePath;
+  } catch (e) {
+    return null;
+  }
+}
+
+function removeFileQuietly(filePath) {
+  if (!filePath) return;
+  fs.unlink(filePath, () => {});
+}
+
+function buildBaseYtdlpArgs(tempCookiePath) {
+  const args = ['--no-playlist'];
+  if (tempCookiePath) {
+    args.push('--cookies', tempCookiePath);
+  }
+  if (YTDLP_PROXY) {
+    args.push('--proxy', YTDLP_PROXY);
+  }
+  return args;
+}
+
+/** Map yt-dlp stderr to an actionable Indonesian message without leaking cookie secrets. */
+function classifyYtdlpError(stderr, errMsg, mode) {
+  const errOutput = (stderr || '') + (errMsg || '');
+  if (errOutput.includes("Sign in to confirm you’re not a bot") || errOutput.includes("confirm you're not a bot")) {
+    const status = inspectCookiesStatus();
+    if (!status.exists) {
+      return 'YouTube mendeteksi bot pada IP server (cookies.txt belum tersedia).';
+    }
+    if (!status.hasYoutubeLoginInfo || !status.hasYoutubeSid) {
+      return 'YouTube menolak akses karena cookies.txt belum memiliki sesi login .youtube.com (LOGIN_INFO). Ekspor ulang via Incognito youtube.com/robots.txt dengan akun cadangan.';
+    }
+    return 'YouTube mendeteksi bot pada IP server. Perbarui cookies via Incognito youtube.com/robots.txt atau gunakan YTDLP_PROXY residensial.';
+  }
+  if (errOutput.includes('This video is unavailable') || errOutput.includes('Video unavailable')) {
+    return 'Video tidak tersedia atau telah dihapus oleh pemiliknya.';
+  }
+  if (errOutput.includes('Private video')) {
+    return 'Video ini bersifat privat (Private video).';
+  }
+  return mode === 'download'
+    ? 'Gagal mengonversi file. Silakan coba link lain.'
+    : 'Gagal mengambil informasi link. Pastikan link publik dan benar.';
 }
 
 app.use(cors());
@@ -57,6 +136,16 @@ function formatDuration(sec) {
   return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
 
+// 0. Endpoint: Health & diagnostic status cookies (tanpa membocorkan nilai cookie)
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'donat',
+    cookies: inspectCookiesStatus(),
+    proxyConfigured: Boolean(YTDLP_PROXY)
+  });
+});
+
 // 1. Endpoint: Ambil Info Video / Audio
 app.get('/api/info', (req, res) => {
   const targetUrl = sanitizeUrl(req.query.url);
@@ -64,21 +153,16 @@ app.get('/api/info', (req, res) => {
     return res.status(400).json({ error: 'URL harus diisi' });
   }
 
+  const tempId = Date.now() + '_' + Math.floor(Math.random() * 100000);
+  const tempCookiePath = prepareCookieCopy(tempId);
+
   // Jalankan yt-dlp untuk dump JSON metadata
-  const infoArgs = ['--dump-single-json', '--no-playlist', ...getCookieArgs(), targetUrl];
+  const infoArgs = ['--dump-single-json', ...buildBaseYtdlpArgs(tempCookiePath), targetUrl];
   execFile(YTDLP_PATH, infoArgs, { maxBuffer: 1024 * 1024 * 15 }, (err, stdout, stderr) => {
+    removeFileQuietly(tempCookiePath);
     if (err) {
       console.error('yt-dlp info error:', stderr);
-      const errOutput = (stderr || '') + (err.message || '');
-      let errorMsg = 'Gagal mengambil informasi link. Pastikan link publik dan benar.';
-      if (errOutput.includes("Sign in to confirm you’re not a bot") || errOutput.includes("confirm you're not a bot")) {
-        errorMsg = 'YouTube mendeteksi bot pada server. Perbarui cookies atau coba link YouTube Shorts / TikTok / Instagram lainnya.';
-      } else if (errOutput.includes('This video is unavailable') || errOutput.includes('Video unavailable')) {
-        errorMsg = 'Video tidak tersedia atau telah dihapus oleh pemiliknya.';
-      } else if (errOutput.includes('Private video')) {
-        errorMsg = 'Video ini bersifat privat (Private video).';
-      }
-      return res.status(500).json({ error: errorMsg });
+      return res.status(500).json({ error: classifyYtdlpError(stderr, err.message, 'info') });
     }
 
     try {
@@ -126,10 +210,11 @@ app.get('/api/download', (req, res) => {
   }
 
   const cleanTitle = sanitizeFilename(title || 'donat_download');
-  const tempId = Date.now() + '_' + Math.floor(Math.random() * 1000);
+  const tempId = Date.now() + '_' + Math.floor(Math.random() * 100000);
   const tempDir = os.tmpdir();
+  const tempCookiePath = prepareCookieCopy(tempId);
 
-  let args = ['--no-playlist', ...getCookieArgs()];
+  let args = buildBaseYtdlpArgs(tempCookiePath);
   let ext = 'mp4';
   let contentType = 'video/mp4';
 
@@ -173,26 +258,35 @@ app.get('/api/download', (req, res) => {
 
   // Jalankan proses download ke temporary file di server
   const proc = spawn(YTDLP_PATH, args);
+  let stderrTail = '';
 
   proc.stderr.on('data', (d) => {
-    // Logging progress bila perlu
+    stderrTail = (stderrTail + d.toString()).slice(-8192);
+  });
+
+  proc.on('error', (spawnErr) => {
+    removeFileQuietly(tempCookiePath);
+    console.error('[DONAT] Failed to spawn yt-dlp:', spawnErr);
+    if (!res.headersSent) {
+      res.status(500).send('Gagal menjalankan proses konversi di server.');
+    }
   });
 
   proc.on('close', (code) => {
+    removeFileQuietly(tempCookiePath);
     if (code !== 0) {
-      console.error('[DONAT] Error during yt-dlp execution code:', code);
+      console.error('[DONAT] Error during yt-dlp execution code:', code, stderrTail);
       if (!res.headersSent) {
-        return res.status(500).send('Gagal mengonversi file. Silakan coba link lain.');
+        return res.status(500).send(classifyYtdlpError(stderrTail, '', 'download'));
       }
       return;
     }
 
-    // Temukan file output
-    const expectedFile = path.join(tempDir, `donat_${tempId}.${ext}`);
-    
-    // Cek keberadaan file
+    // Cek keberadaan file output
     fs.readdir(tempDir, (err, files) => {
-      const found = files.find(f => f.startsWith(`donat_${tempId}`));
+      const found = !err && Array.isArray(files)
+        ? files.find(f => f.startsWith(`donat_${tempId}`))
+        : null;
       if (!found) {
         if (!res.headersSent) res.status(500).send('File hasil konversi tidak ditemukan.');
         return;
